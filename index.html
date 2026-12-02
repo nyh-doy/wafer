@@ -1,0 +1,302 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<style>
+  :root{
+    --accent:#22B59B; --accent-soft:#3ACCAD; --mint:#E2F6F2;
+    --coral:#F16951; --light:#DCE3E8; --ink:#2B2F33; --sub:#8A96A3;
+    --wafer-out:#EEF2F5; --wafer-ok:#22B59B; --wafer-bad:#F16951;
+  }
+  *{box-sizing:border-box;}
+  html,body{margin:0;padding:0;background:transparent;overflow:hidden;}
+  body{
+    font-family:'Pretendard','Noto Sans KR',-apple-system,BlinkMacSystemFont,sans-serif;
+    color:var(--ink); font-size:14px;
+  }
+  .wrap{display:flex; gap:20px; align-items:flex-start; flex-wrap:wrap;}
+
+  .stage{flex:none;}
+  canvas{
+    display:block; border-radius:16px; background:#fff;
+    border:1px solid var(--light); cursor:crosshair; touch-action:none;
+  }
+  .hint{font-size:12px; color:var(--sub); margin-top:8px; text-align:center;}
+
+  .panel{flex:1; min-width:230px; display:flex; flex-direction:column; gap:14px;}
+  .grp{}
+  .grp > .lab{
+    font-size:11px; letter-spacing:.12em; text-transform:uppercase;
+    color:var(--accent); font-weight:600; margin-bottom:6px;
+  }
+  .seg{display:flex; gap:6px; flex-wrap:wrap;}
+  button{
+    font-family:inherit; font-size:13px; color:var(--ink);
+    background:#fff; border:1px solid var(--light); border-radius:999px;
+    padding:7px 14px; cursor:pointer; transition:.12s;
+  }
+  button:hover{border-color:var(--accent-soft);}
+  button.on{background:var(--accent); border-color:var(--accent); color:#fff; font-weight:500;}
+  button.ghost{color:var(--sub);}
+
+  .presets{display:grid; grid-template-columns:repeat(3,1fr); gap:6px;}
+  .presets button{padding:7px 4px; font-size:12px; border-radius:10px;}
+
+  .stats{display:flex; gap:16px; background:var(--mint); border-radius:14px; padding:12px 16px;}
+  .stats div span{display:block; font-size:11px; color:#5b6b70;}
+  .stats div b{font-size:18px; font-weight:600; color:var(--accent); font-variant-numeric:tabular-nums;}
+  .stats div b.bad{color:var(--coral);}
+
+  .legend{display:flex; gap:14px; font-size:12px; color:#555; flex-wrap:wrap;}
+  .legend i{display:inline-block;width:11px;height:11px;border-radius:3px;margin-right:5px;vertical-align:-1px;}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="stage">
+    <canvas id="cv" width="384" height="384"></canvas>
+    <div class="hint">드래그해서 불량 die를 칠하세요 · 64 × 64 고정</div>
+  </div>
+
+  <div class="panel">
+    <div class="grp">
+      <div class="lab">도구</div>
+      <div class="seg" id="toolSeg">
+        <button data-tool="paint" class="on">불량 칠하기</button>
+        <button data-tool="erase">지우개</button>
+      </div>
+    </div>
+
+    <div class="grp">
+      <div class="lab">붓 크기</div>
+      <div class="seg" id="brushSeg">
+        <button data-r="0" class="on">작게</button>
+        <button data-r="1">중간</button>
+        <button data-r="2">크게</button>
+      </div>
+    </div>
+
+    <div class="grp">
+      <div class="lab">예시 패턴</div>
+      <div class="presets" id="presets"></div>
+    </div>
+
+    <div class="stats">
+      <div><span>정상 die</span><b id="sOk">0</b></div>
+      <div><span>불량 die</span><b class="bad" id="sBad">0</b></div>
+      <div><span>불량 비율</span><b class="bad" id="sRatio">0.0%</b></div>
+    </div>
+
+    <div class="legend">
+      <span><i style="background:#EEF2F5"></i>웨이퍼 바깥</span>
+      <span><i style="background:#22B59B"></i>정상 die</span>
+      <span><i style="background:#F16951"></i>불량 die</span>
+    </div>
+
+    <div class="seg">
+      <button id="clearBtn" class="ghost">전부 지우기</button>
+    </div>
+  </div>
+</div>
+
+<script>
+// ---------------- Streamlit 컴포넌트 프로토콜 ----------------
+function post(type, data){
+  window.parent.postMessage(Object.assign({isStreamlitMessage:true, type:type}, data), "*");
+}
+
+// 높이는 '내용의 실제 높이'로 재고, 값이 바뀔 때만 보낸다.
+// documentElement.scrollHeight를 쓰면 iframe이 커질 때마다 그 값도 같이 커져서
+// 높이가 끝없이 자라고 페이지가 계속 흔들린다.
+let lastH = -1;
+function setHeight(){
+  const el = document.querySelector(".wrap");
+  if(!el) return;
+  const h = Math.ceil(el.getBoundingClientRect().height) + 10;
+  if(h !== lastH){ lastH = h; post("streamlit:setFrameHeight", {height:h}); }
+}
+function sendValue(v){ post("streamlit:setComponentValue", {value:v, dataType:"json"}); }
+
+// ---------------- 웨이퍼 상태 ----------------
+const N = 64;                 // 64x64 고정
+const CELL = 6;               // 384 / 64
+const cv = document.getElementById("cv");
+const ctx = cv.getContext("2d");
+
+// 0 = 웨이퍼 바깥, 1 = 정상 die, 2 = 불량 die
+let grid = new Uint8Array(N*N);
+const idx = (r,c) => r*N + c;
+
+const CX = (N-1)/2, CY = (N-1)/2, R = N/2 - 0.5;
+function insideWafer(r,c){
+  const dx = c - CX, dy = r - CY;
+  return Math.sqrt(dx*dx + dy*dy) <= R;
+}
+function resetWafer(){
+  for(let r=0;r<N;r++) for(let c=0;c<N;c++) grid[idx(r,c)] = insideWafer(r,c) ? 1 : 0;
+}
+
+const COLORS = {0:"#EEF2F5", 1:"#22B59B", 2:"#F16951"};
+function draw(){
+  ctx.clearRect(0,0,cv.width,cv.height);
+  for(let r=0;r<N;r++){
+    for(let c=0;c<N;c++){
+      ctx.fillStyle = COLORS[grid[idx(r,c)]];
+      ctx.fillRect(c*CELL, r*CELL, CELL, CELL);
+    }
+  }
+}
+
+function stats(){
+  let ok=0, bad=0;
+  for(let i=0;i<grid.length;i++){ if(grid[i]===1) ok++; else if(grid[i]===2) bad++; }
+  const tot = ok+bad;
+  document.getElementById("sOk").textContent = ok;
+  document.getElementById("sBad").textContent = bad;
+  document.getElementById("sRatio").textContent = tot ? (bad/tot*100).toFixed(1)+"%" : "0.0%";
+  return {ok, bad, tot};
+}
+
+// 파이썬으로는 4096자 문자열로 보낸다 (리스트보다 가볍다)
+// 주의: 값을 보내면 Streamlit이 스크립트를 다시 돌린다. 그래서 '사용자가 무언가
+// 했을 때'만 보낸다. 처음 뜰 때나 파이썬이 보내준 상태를 되살릴 때는 보내지 않는다.
+let seq = 0;
+function emit(){
+  const s = stats();
+  sendValue({ grid: Array.from(grid).join(""), n: N, ok: s.ok, bad: s.bad, seq: ++seq });
+}
+
+// ---------------- 그리기 ----------------
+let tool = "paint", brush = 0, drawing = false;
+
+function paintAt(px, py){
+  const c0 = Math.floor(px / CELL), r0 = Math.floor(py / CELL);
+  const val = tool === "paint" ? 2 : 1;
+  let touched = false;
+  for(let dr=-brush; dr<=brush; dr++){
+    for(let dc=-brush; dc<=brush; dc++){
+      if(brush===2 && Math.abs(dr)===2 && Math.abs(dc)===2) continue; // 살짝 둥근 붓
+      const r = r0+dr, c = c0+dc;
+      if(r<0||r>=N||c<0||c>=N) continue;
+      if(grid[idx(r,c)] === 0) continue;        // 웨이퍼 바깥은 건드리지 않는다
+      if(grid[idx(r,c)] !== val){ grid[idx(r,c)] = val; touched = true; }
+    }
+  }
+  return touched;
+}
+
+function posOf(e){
+  const rect = cv.getBoundingClientRect();
+  const t = e.touches ? e.touches[0] : e;
+  return [ (t.clientX - rect.left) * cv.width / rect.width,
+           (t.clientY - rect.top)  * cv.height / rect.height ];
+}
+
+function onDown(e){ e.preventDefault(); drawing = true; const [x,y]=posOf(e); if(paintAt(x,y)) draw(); stats(); }
+function onMove(e){ if(!drawing) return; e.preventDefault(); const [x,y]=posOf(e); if(paintAt(x,y)) draw(); stats(); }
+function onUp(){ if(!drawing) return; drawing = false; emit(); }
+
+cv.addEventListener("mousedown", onDown);
+cv.addEventListener("mousemove", onMove);
+window.addEventListener("mouseup", onUp);
+cv.addEventListener("touchstart", onDown, {passive:false});
+cv.addEventListener("touchmove", onMove, {passive:false});
+window.addEventListener("touchend", onUp);
+
+// ---------------- 도구 버튼 ----------------
+function segHandler(id, fn){
+  document.getElementById(id).addEventListener("click", e=>{
+    const b = e.target.closest("button"); if(!b) return;
+    [...e.currentTarget.querySelectorAll("button")].forEach(x=>x.classList.remove("on"));
+    b.classList.add("on"); fn(b);
+  });
+}
+segHandler("toolSeg",  b => tool  = b.dataset.tool);
+segHandler("brushSeg", b => brush = parseInt(b.dataset.r,10));
+
+document.getElementById("clearBtn").addEventListener("click", ()=>{
+  resetWafer(); draw(); emit();
+});
+
+// ---------------- 예시 패턴 ----------------
+const rnd = (a,b) => a + Math.random()*(b-a);
+
+function markIf(test){
+  resetWafer();
+  for(let r=0;r<N;r++) for(let c=0;c<N;c++){
+    if(grid[idx(r,c)] === 0) continue;
+    const dx = c - CX, dy = r - CY;
+    const rad = Math.sqrt(dx*dx+dy*dy) / R;          // 0(중심) ~ 1(가장자리)
+    const ang = Math.atan2(dy, dx);                   // -pi ~ pi
+    if(test(rad, ang, r, c)) grid[idx(r,c)] = 2;
+  }
+}
+
+const PRESETS = {
+  "Center": () => { const s = rnd(.22,.34), n = rnd(0,.05);
+      markIf(rad => rad < s + rnd(-n,n)); },
+
+  "Donut": () => { const i = rnd(.34,.44), o = i + rnd(.16,.24), n = rnd(0,.04);
+      markIf(rad => rad > i + rnd(-n,n) && rad < o + rnd(-n,n)); },
+
+  "Edge-Ring": () => { const i = rnd(.76,.86), n = rnd(0,.04);
+      markIf(rad => rad > i + rnd(-n,n)); },
+
+  "Edge-Loc": () => { const a0 = rnd(-Math.PI,Math.PI), w = rnd(.5,1.1), i = rnd(.72,.84);
+      markIf((rad,ang) => { let d = Math.abs(ang-a0); d = Math.min(d, 2*Math.PI-d);
+                            return rad > i && d < w/2; }); },
+
+  "Loc": () => { const a = rnd(-Math.PI,Math.PI), rr = rnd(.25,.62), s = rnd(.10,.17);
+      const tx = CX + Math.cos(a)*rr*R, ty = CY + Math.sin(a)*rr*R;
+      markIf((rad,ang,r,c) => Math.hypot(c-tx, r-ty) < s*R + rnd(-1,1)); },
+
+  "Random": () => { const p = rnd(.10,.18);
+      markIf(() => Math.random() < p); },
+
+  "Scratch": () => { const a = rnd(0,Math.PI), curve = rnd(-.9,.9), th = rnd(.9,1.7);
+      const ox = rnd(-.25,.25)*R, oy = rnd(-.25,.25)*R;
+      markIf((rad,ang,r,c) => {
+        const x = c-CX-ox, y = r-CY-oy;
+        const u =  x*Math.cos(a) + y*Math.sin(a);
+        const v = -x*Math.sin(a) + y*Math.cos(a);
+        return Math.abs(v - curve*(u/R)*(u/R)*R*0.5) < th;
+      }); },
+
+  "Near-full": () => { const n = rnd(.03,.09);
+      markIf(() => Math.random() > n); },
+
+  "none": () => { const p = rnd(.004,.015);
+      markIf(() => Math.random() < p); },
+};
+
+const pbox = document.getElementById("presets");
+Object.keys(PRESETS).forEach(name=>{
+  const b = document.createElement("button");
+  b.textContent = name;
+  b.addEventListener("click", ()=>{ PRESETS[name](); draw(); emit(); });
+  pbox.appendChild(b);
+});
+
+// ---------------- 시작 ----------------
+let lastRestored = null;
+
+window.addEventListener("message", ev=>{
+  const d = ev.data;
+  if(!d || d.type !== "streamlit:render") return;
+
+  // 파이썬이 들고 있던 그림을 되살린다 (재실행으로 iframe이 새로 뜬 경우)
+  const r = d.args && d.args.restore;
+  if(r && typeof r === "string" && r.length === N*N && r !== lastRestored){
+    lastRestored = r;
+    for(let i=0;i<grid.length;i++) grid[i] = r.charCodeAt(i) - 48;
+    draw(); stats();      // 되살릴 때는 emit 하지 않는다 — 무한 재실행을 막는다
+  }
+  setHeight();
+});
+
+resetWafer(); draw(); stats();
+post("streamlit:componentReady", {apiVersion:1});
+setHeight();
+</script>
+</body>
+</html>
